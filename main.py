@@ -26,7 +26,7 @@ from pathlib import Path
 from ursina import (
     Ursina, Entity, Button, Sky, DirectionalLight, AmbientLight, Text, Audio,
     camera, scene, mouse, held_keys, color, raycast, destroy, application,
-    Vec2, Vec3, BoxCollider, window, time,
+    Vec2, Vec3, BoxCollider, window, time, invoke,
 )
 from ursina.prefabs.first_person_controller import FirstPersonController
 
@@ -100,6 +100,39 @@ attack_cd = fx_t = 0.0
 cam_shake = 0.0          # decays to 0; drives per-frame rotation jitter
 bob_t    = 0.0           # phase accumulator for walking camera bob
 
+# --- perf ---
+_last_timer_sec = -1     # only rebuild HUD text when the displayed second changes
+
+# --- combo ---
+combo        = 0
+combo_timer  = 0.0
+COMBO_WINDOW = 2.0       # seconds before combo resets
+
+# --- stamina ---
+stamina          = 100.0
+STAMINA_MAX      = 100.0
+stamina_exhausted = False   # exhaustion lock: can't sprint until fully above 20
+stamina_regen_lock = 0.0    # seconds of forced regen after exhaustion
+
+# --- ammo ---
+ammo     = {"gun": 30, "bow": 6, "grenade": 3}
+MAX_AMMO = {"gun": 30, "bow": 6, "grenade": 3}
+reloading = False
+reload_timer = 0.0
+reload_weapon = None    # which weapon is actually reloading (may differ from current_weapon)
+RELOAD_TIME  = {"gun": 1.4, "bow": 0.8, "grenade": 0.0}
+
+# --- upgrades (persist across levels within a run) ---
+dmg_mult    = 1.0    # applied to all enemy damage dealt
+speed_bonus = 0.0    # added to player base speed
+armor       = 0.0    # fraction of incoming damage blocked (0.0–0.5)
+max_hp      = 100.0  # raised by HP upgrades
+chest_mult  = 1.0    # chest reward multiplier
+combo_ext   = 0.0    # extra seconds on combo window
+upgrade_pending   = False
+upgrade_cards     = []   # UI entity list for the upgrade screen
+_upgrade_choices  = []   # (label, description, apply_fn) for current offer
+
 # ---------------------------------------------------------------------------
 # Grid helpers
 # ---------------------------------------------------------------------------
@@ -123,7 +156,17 @@ def random_open():
         if cell_free(x, z) and (abs(x - PLAYER_SPAWN_CELL[0]) > 6
                                 or abs(z - PLAYER_SPAWN_CELL[1]) > 6):
             return (x, z)
+    for _ in range(200):            # Bug 5: relax distance constraint before giving up
+        x, z = random.randint(3, WIDTH - 4), random.randint(3, HEIGHT - 4)
+        if cell_free(x, z):
+            return (x, z)
     return (WIDTH // 2, HEIGHT // 2)
+
+
+def _hunter_passable(x, z):
+    """Bug 4: hunters avoid water and lava, not just solid walls."""
+    c = (int(round(x)), int(round(z)))
+    return not _blocked(x, z) and c not in water_cells and c not in lava_cells
 
 # ---------------------------------------------------------------------------
 # Voxel
@@ -234,15 +277,35 @@ class Hunter(Entity):
         self.alive = True
         self.speed = random.uniform(1.8, 2.6) * SPEED_MULT
         self.attack_cd = random.uniform(0.5, 2.0)
+        # AI state machine: "patrol" → "alert" → "chase"
+        self.state = "patrol"
+        self.patrol_dir = _random_dir()
+        self.patrol_timer = random.uniform(1.5, 3.5)
+        self.last_seen = None    # world position where player was last seen
+        self._los_check_cd = random.uniform(0, 0.2)   # stagger LOS raycasts
 
     def move_toward(self, d):
         step = d * self.speed * time.dt
-        if not _blocked(self.x + step.x, self.z + step.z):
+        if _hunter_passable(self.x + step.x, self.z + step.z):
             self.position += step
-        elif not _blocked(self.x + step.x, self.z):
+        elif _hunter_passable(self.x + step.x, self.z):
             self.x += step.x
-        elif not _blocked(self.x, self.z + step.z):
+        elif _hunter_passable(self.x, self.z + step.z):
             self.z += step.z
+
+    def _can_see_player(self, dist):
+        """LOS check throttled to ~5 Hz per hunter to avoid raycast spam."""
+        self._los_check_cd -= time.dt
+        if self._los_check_cd > 0:
+            return self.state == "chase"   # assume last known state between checks
+        self._los_check_cd = 0.2
+        if dist > 22:
+            return False
+        origin = self.world_position + Vec3(0, 1.4, 0)
+        target = player.world_position + Vec3(0, 1.0, 0)
+        direction = (target - origin).normalized()
+        hit = raycast(origin, direction, distance=dist + 1, ignore=[self, player], debug=False)
+        return not hit.hit
 
     def update(self):
         if not self.alive or player_dead or transitioning:
@@ -252,11 +315,55 @@ class Hunter(Entity):
         to = player.world_position - self.world_position
         to.y = 0
         dist = to.length()
-        if dist > 0.001:
-            d = to / dist
+        if dist < 0.001:
+            self.attack_cd -= time.dt; return
+
+        d = to / dist
+
+        # --- state transitions ---
+        sees = self._can_see_player(dist)
+        if sees:
+            self.last_seen = Vec3(player.world_position)
+            if dist <= 18:
+                self.state = "chase"
+            else:
+                self.state = "alert"
+        elif self.state == "chase" and dist > 20:
+            self.state = "alert"   # lost sight: investigate last known position
+        elif self.state == "alert" and self.last_seen is not None:
+            to_ls = self.last_seen - self.world_position
+            to_ls.y = 0
+            if to_ls.length() < 1.5:
+                self.last_seen = None
+                self.state = "patrol"
+
+        if self.state == "patrol":
+            self.rotation_y = math.degrees(math.atan2(self.patrol_dir.x, self.patrol_dir.z))
+            self._do_patrol()
+        elif self.state == "alert" and self.last_seen is not None:
+            ls_dir = (self.last_seen - self.world_position)
+            ls_dir.y = 0
+            ls_len = ls_dir.length()
+            if ls_len > 0.5:
+                self.rotation_y = math.degrees(math.atan2(ls_dir.x, ls_dir.z))
+                self.move_toward(ls_dir / ls_len)
+        else:
             self.rotation_y = math.degrees(math.atan2(d.x, d.z))
             self.act(d, dist)
+
         self.attack_cd -= time.dt
+
+    def _do_patrol(self):
+        self.patrol_timer -= time.dt
+        if self.patrol_timer <= 0:
+            self.patrol_dir = _random_dir()
+            self.patrol_timer = random.uniform(1.5, 3.5)
+        nxt_x = self.x + self.patrol_dir.x * self.speed * 0.6 * time.dt
+        nxt_z = self.z + self.patrol_dir.z * self.speed * 0.6 * time.dt
+        if _hunter_passable(nxt_x, nxt_z):
+            self.x, self.z = nxt_x, nxt_z
+        else:
+            self.patrol_dir = _random_dir()
 
     def act(self, d, dist):
         raise NotImplementedError
@@ -303,6 +410,69 @@ class ArcherHunter(Hunter):
             origin = self.world_position + Vec3(0, 1.6, 0)
             aim = (player.world_position + Vec3(0, 1.0, 0) - origin).normalized()
             Arrow(origin + aim, aim * 28 + Vec3(0, 4, 0), owner="enemy")
+
+
+boss_spawned = False   # only one boss per level
+
+
+class BossHunter(Hunter):
+    """Oversized hunter with 8× HP, alternates charging and shooting arrows."""
+    def __init__(self, position):
+        super().__init__(position, cloth=color.hsv(280, 0.85, 0.7))
+        self.health = HUNTER_HP * 8
+        self.speed  = (random.uniform(1.8, 2.6) * SPEED_MULT) * 0.9
+        self.scale  = Vec3(1, 1, 1)
+        self.animate_scale(1.8, duration=0.5)    # dramatic entrance grow
+        self.phase = "charge"
+        self.phase_timer = random.uniform(2.5, 4.0)
+        # floating health bar above the boss
+        self._hbar_bg = Entity(parent=camera.ui, model="quad",
+                               color=color.hsv(0, 0, 0.15), scale=(0.4, 0.025),
+                               position=Vec2(0, 0.38))
+        self._hbar_fg = Entity(parent=camera.ui, model="quad",
+                               color=color.red, origin=(-0.5, 0),
+                               scale=(0.4, 0.025), position=Vec2(-0.2, 0.38))
+        t = Text(text="BOSS", parent=camera.ui, scale=1.2,
+                 color=color.red, position=Vec2(0, 0.41), origin=(0, 0))
+        self._boss_label = t
+        popup("BOSS SPAWNED!", color.red)
+        trigger_shake(0.8)
+
+    def act(self, d, dist):
+        self.phase_timer -= time.dt
+        if self.phase_timer <= 0:
+            self.phase = "shoot" if self.phase == "charge" else "charge"
+            self.phase_timer = random.uniform(2.0, 3.5)
+        if self.phase == "charge":
+            self.move_toward(d)
+            if self.attack_cd <= 0 and dist < 2.0:
+                self.attack_cd = 1.2
+                damage_player(18)
+        else:
+            if dist < 6:
+                self.move_toward(-d)
+            if self.attack_cd <= 0 and dist < 28:
+                self.attack_cd = 1.0
+                origin = self.world_position + Vec3(0, 1.6, 0)
+                aim = (player.world_position + Vec3(0, 1.0, 0) - origin).normalized()
+                Arrow(origin + aim, aim * 24 + Vec3(0, 3, 0), owner="enemy")
+        # update floating health bar
+        if self._hbar_fg:
+            frac = max(0, self.health / (HUNTER_HP * 8))
+            self._hbar_fg.scale_x = 0.4 * frac
+
+    def die(self):
+        if self._hbar_bg:
+            destroy(self._hbar_bg)
+            destroy(self._hbar_fg)
+            destroy(self._boss_label)
+        # drop a guaranteed large chest
+        cx, cz = random_open()
+        c = Chest((cx, cz))
+        c.reward = ("pts", 500)
+        chest_list.append(c)
+        popup("BOSS DEFEATED! +500 pts chest dropped!", color.yellow)
+        super().die()
 
 
 class Arrow(Entity):
@@ -367,6 +537,7 @@ class Grenade(Entity):
     def explode(self):
         play("explosion")
         trigger_shake(1.2)
+        _alert_nearby_hunters(radius=18.0)
         spawn_particles(self.world_position, color.hsv(25, 0.9, 1.0), count=22, speed=9.0)
         boom = Entity(parent=world_root, model="sphere", color=color.hsv(25, 0.9, 1.0),
                       position=self.world_position, scale=0.5)
@@ -431,11 +602,16 @@ class Chest(Entity):
                         color.hsv(50, 0.9, 1.0), count=18, speed=5)
         trigger_shake(0.22)
         if kind == "pts":
-            points += amount
-            popup(f"+{amount} pts!", color.yellow)
+            scaled_pts = int(amount * chest_mult)
+            points += scaled_pts
+            popup(f"+{scaled_pts} pts!", color.yellow)
         else:
-            health = min(100.0, health + amount)
+            health = min(max_hp, health + amount)
             popup(f"+{amount} HP!", color.lime)
+        # 50% chance to also drop ammo for a random weapon
+        if random.random() < 0.5:
+            w = random.choice(["gun", "bow", "grenade"])
+            _give_ammo(w, {"gun": 10, "bow": 3, "grenade": 1}[w])
         play("switch")
         refresh_hud()
         self.lid.animate_position(Vec3(0, 0.90, -0.42), duration=0.25)
@@ -634,7 +810,9 @@ def build_volcano(vx, vz, max_r, h_top):
     for ang in (0.4, 2.3, 4.0, 5.3):    # flowing streams + base pools
         dx, dz = math.sin(ang), math.cos(ang)
         for rr in range(2, max_r + 2):
-            add_lava_block(vx + round(dx * rr), max(1, h_top - rr + 1), vz + round(dz * rr))
+            gx, gz = vx + round(dx * rr), vz + round(dz * rr)
+            if (gx, gz) not in solid_cells:
+                add_lava_block(gx, max(1, h_top - rr + 1), gz)
         bx, bz = vx + round(dx * (max_r + 1)), vz + round(dz * (max_r + 1))
         for ox in range(-1, 2):
             for oz in range(-1, 2):
@@ -714,6 +892,8 @@ grenade_model = Entity(parent=camera, model="sphere", color=color.hsv(120, 0.6, 
 WEAPONS = ["gun", "knife", "bow", "grenade"]
 WEAPON_ENTS = {"gun": gun, "knife": knife, "bow": bow, "grenade": grenade_model}
 current_weapon = "gun"
+for _name, _ent in WEAPON_ENTS.items():   # only the starting weapon should be visible
+    _ent.enabled = (_name == current_weapon)
 
 Entity(parent=camera.ui, model="quad", color=color.white, scale=(0.001, 0.025))
 Entity(parent=camera.ui, model="quad", color=color.white, scale=(0.025, 0.001))
@@ -730,10 +910,17 @@ Entity(parent=camera.ui, model="quad", color=color.hsv(0, 0, 0.18),
 hp_fg = Entity(parent=camera.ui, model="quad", color=color.lime,
                origin=(-0.5, 0), position=(HPX, -0.40), scale=(0.32, 0.035))
 
-score_text = Text(text="", position=Vec2(-0.86, 0.46), scale=1.1, color=color.white)
+# Stamina bar (below HP bar)
+Entity(parent=camera.ui, model="quad", color=color.hsv(0, 0, 0.18),
+       origin=(-0.5, 0), position=(HPX, -0.445), scale=(0.32, 0.025))
+stamina_fg = Entity(parent=camera.ui, model="quad", color=color.hsv(210, 0.8, 0.9),
+                    origin=(-0.5, 0), position=(HPX, -0.445), scale=(0.32, 0.025))
+
+score_text  = Text(text="", position=Vec2(-0.86, 0.46), scale=1.1, color=color.white)
 weapon_text = Text(text="", position=Vec2(0.45, -0.40), scale=1.3, color=color.yellow)
+combo_text  = Text(text="", position=Vec2(0.45, -0.34), scale=1.4, color=color.orange)
 status_text = Text(text="", origin=(0, 0), scale=2.2, color=color.azure)
-Text(text="WASD move  LMB attack  RMB place  1-4 weapons  R find target  ESC quit",
+Text(text="WASD move  SHIFT sprint  LMB attack  RMB place  1-4 weapons  R find/reload  ESC quit",
      position=Vec2(-0.86, -0.46), scale=0.8, color=color.hsv(0, 0, 0.85))
 
 
@@ -754,7 +941,12 @@ def refresh_hud():
                        f"Score {total_points + points}   "
                        f"Time {mm}:{ss:02d}")
     names = {"gun": "GUN", "knife": "KNIFE", "bow": "BOW", "grenade": "GRENADE"}
-    weapon_text.text = f"[{names[current_weapon]}]"
+    if current_weapon in ammo:
+        a, m = ammo[current_weapon], MAX_AMMO[current_weapon]
+        suffix = f"  {a}/{m}" + (" RELOADING" if reloading and current_weapon == reload_weapon else "")
+    else:
+        suffix = ""
+    weapon_text.text = f"[{names[current_weapon]}]{suffix}"
     frac = max(0.0, health) / 100.0
     hp_fg.scale_x = 0.32 * frac
     hp_fg.color = color.lime if frac > 0.5 else (color.orange if frac > 0.25 else color.red)
@@ -777,7 +969,7 @@ def damage_player(amount):
     global health
     if player_dead or transitioning:
         return
-    health -= amount
+    health -= amount * (1.0 - armor)
     play("hurt")
     trigger_shake(min(0.8, float(amount) / 25.0))
     damage_overlay.alpha = min(0.6, damage_overlay.alpha + 0.4)
@@ -852,17 +1044,39 @@ def locate_target():
 # Attacks
 # ---------------------------------------------------------------------------
 def _hit_enemy(entity, dmg):
-    global points
+    global points, combo, combo_timer
+    scaled = max(1, int(dmg * dmg_mult))
     if isinstance(entity, Sheep) and entity.alive:
-        entity.die(); points += 10; flash_hit(); refresh_hud(); return True
+        entity.die()
+        _register_kill(10)
+        flash_hit(); refresh_hud(); return True
     if isinstance(entity, Hunter) and entity.alive:
-        entity.hit(dmg)
+        entity.hit(scaled)
         flash_hit()
         if not entity.alive:
-            points += 30 if isinstance(entity, ArcherHunter) else 20
+            base = 30 if isinstance(entity, ArcherHunter) else 20
+            _register_kill(base)
             refresh_hud()
         return True
     return False
+
+
+def _register_kill(base_pts):
+    """Award points with combo multiplier and update combo state."""
+    global points, combo, combo_timer
+    combo += 1
+    combo_timer = COMBO_WINDOW + combo_ext
+    bonus = int(base_pts * (1.0 + combo * 0.3))
+    points += bonus
+    if combo >= 2:
+        combo_text.text = f"x{combo} COMBO"
+        combo_text.color = color.hsv(30 + combo * 8, 0.9, 1.0)
+        combo_text.animate_scale(1.6, duration=0.06)
+        combo_text.animate_scale(1.4, duration=0.12, delay=0.06)
+    if combo >= 5:
+        popup("RAMPAGE!", color.red)
+        time.time_scale = 0.35
+        invoke(lambda: setattr(time, "time_scale", 1.0), delay=0.22)
 
 
 def _hit_interactive(entity):
@@ -873,8 +1087,48 @@ def _hit_interactive(entity):
     return False
 
 
+def _dry_fire():
+    """Click sound + red weapon label flash when out of ammo."""
+    weapon_text.color = color.red
+    invoke(lambda: setattr(weapon_text, "color", color.yellow), delay=0.25)
+    play("switch")
+
+
+def _start_reload():
+    global reloading, reload_timer, reload_weapon
+    if reloading or current_weapon not in ammo:
+        return
+    if ammo[current_weapon] >= MAX_AMMO[current_weapon]:
+        return
+    reloading = True
+    reload_weapon = current_weapon
+    reload_timer = RELOAD_TIME.get(current_weapon, 1.4)
+    refresh_hud()
+
+
+def _give_ammo(weapon, amount):
+    """Add ammo for a weapon, used by chests and breakables."""
+    if weapon in ammo:
+        ammo[weapon] = min(MAX_AMMO[weapon], ammo[weapon] + amount)
+        popup(f"+{amount} {weapon.upper()} ammo", color.cyan)
+        refresh_hud()
+
+
+def _alert_nearby_hunters(radius=10.0):
+    """Gunshot noise: wake up patrolling hunters within radius."""
+    for h in hunter_list:
+        if h.alive and h.state == "patrol":
+            if (h.world_position - player.world_position).length() < radius:
+                h.state = "alert"
+                h.last_seen = Vec3(player.world_position)
+
+
 def shoot_gun():
+    if ammo["gun"] <= 0:
+        _dry_fire(); _start_reload(); return
+    ammo["gun"] -= 1
     play("gunshot")
+    _alert_nearby_hunters()
     trigger_shake(0.18)
     gun.position = GUN_REST + Vec3(0, 0, -0.18)
     gun.animate_position(GUN_REST, duration=0.12)
@@ -886,6 +1140,9 @@ def shoot_gun():
     if hit.hit:
         if not _hit_enemy(hit.entity, 1):
             _hit_interactive(hit.entity)
+    if ammo["gun"] == 0:
+        _start_reload()
+    refresh_hud()
 
 
 def swing_knife():
@@ -908,30 +1165,40 @@ def swing_knife():
 
 
 def fire_bow():
+    if ammo["bow"] <= 0:
+        _dry_fire(); return
+    ammo["bow"] -= 1
     play("bow")
     bow.position = Vec3(0.5, -0.35, 0.85)
     bow.animate_position(Vec3(0.5, -0.35, 1.0), duration=0.2)
     origin = camera.world_position + camera.forward * 1.2
     Arrow(origin, camera.forward * 42 + Vec3(0, 3, 0), owner="player")
+    refresh_hud()
 
 
 def throw_grenade():
+    if ammo["grenade"] <= 0:
+        _dry_fire(); return
+    ammo["grenade"] -= 1
     grenade_model.position = Vec3(0.45, -0.4, 0.6)
     grenade_model.animate_position(Vec3(0.45, -0.4, 0.8), duration=0.2)
     origin = camera.world_position + camera.forward * 1.0 + Vec3(0, -0.2, 0)
     Grenade(origin, camera.forward * 16 + Vec3(0, 7, 0))
+    refresh_hud()
 
 
 def attack():
     global attack_cd
-    if player_dead or transitioning or attack_cd > 0:
+    if (player_dead or transitioning or attack_cd > 0
+            or (reloading and current_weapon == reload_weapon)):
         return
+    rf = 0.7 if rapid_fire_active else 1.0
     if current_weapon == "gun":
-        shoot_gun(); attack_cd = 0.12
+        shoot_gun(); attack_cd = 0.12 * rf
     elif current_weapon == "knife":
         swing_knife(); attack_cd = 0.35
     elif current_weapon == "bow":
-        fire_bow(); attack_cd = 0.6
+        fire_bow(); attack_cd = 0.6 * rf
     else:
         throw_grenade(); attack_cd = 1.1
 
@@ -940,7 +1207,7 @@ def place_block():
     t = mouse.hovered_entity
     if t is None or mouse.world_point is None or mouse.normal is None:
         return
-    if isinstance(t, (Sheep, Hunter, Arrow, Grenade)):   # don't build on creatures
+    if isinstance(t, (Sheep, Hunter, Arrow, Grenade, Chest, Collectible, Breakable)):
         return
     p, n = Vec3(mouse.world_point), Vec3(mouse.normal)
     nx = round(p.x + n.x * 0.5)
@@ -1022,6 +1289,14 @@ LEVELS = [
 
 def clear_level():
     global world_root, lava_mesh
+    # BossHunter's health bar/label live on camera.ui, not world_root, so a
+    # boss that's still alive when the level ends (e.g. time-up) would
+    # otherwise leak its UI onto every subsequent level.
+    for h in hunter_list:
+        if isinstance(h, BossHunter):
+            for ui_ent in (h._hbar_bg, h._hbar_fg, h._boss_label):
+                if ui_ent:
+                    destroy(ui_ent)
     for lst in (sheep_list, hunter_list, projectiles,
                 chest_list, collectible_list, breakable_list):
         lst.clear()
@@ -1038,7 +1313,7 @@ def clear_level():
 def build_level(i):
     global world_root, ground, lava_mesh, WIDTH, HEIGHT, THEME_WALL, HUNTER_HP
     global SPEED_MULT, ARCHER_FIRE, total_sheep, total_hunters, points, level_timer
-    global health, player_dead, intro_timer
+    global health, player_dead, intro_timer, boss_spawned, reloading, reload_timer, reload_weapon
 
     cfg = LEVELS[i]
     clear_level()
@@ -1177,10 +1452,18 @@ def build_level(i):
     total_hunters = len(hunter_list)
     points = 0
     level_timer = LEVEL_SECONDS
-    health = 100.0
+    boss_spawned = False
+    reloading = False
+    reload_timer = 0.0
+    reload_weapon = None
+    combo_text.text = ""
+    health = min(max_hp, 100.0 + 25.0 * (max_hp - 100.0) / 50.0)   # scale with max_hp
     player_dead = False
+    # Reset ammo to full at the start of each new level
+    ammo.update({k: MAX_AMMO[k] for k in ammo})
     player.position = Vec3(PLAYER_SPAWN_CELL[0], 3, PLAYER_SPAWN_CELL[1])
     player.air_time = 0
+    player.speed = 7.0 + speed_bonus
     set_weapon("gun")
     intro_timer = 3.0
     status_text.color = color.azure
@@ -1189,9 +1472,120 @@ def build_level(i):
     refresh_hud()
 
 # ---------------------------------------------------------------------------
+# Upgrade system
+# ---------------------------------------------------------------------------
+rapid_fire_active = False   # tracked separately since it modifies attack() cooldown
+
+
+def _upg_speed():
+    global speed_bonus
+    speed_bonus += 1.4
+    player.speed += 1.4
+
+def _upg_damage():
+    global dmg_mult
+    dmg_mult += 0.5
+
+def _upg_armor():
+    global armor
+    armor = min(0.5, armor + 0.25)
+
+def _upg_maxhp():
+    global max_hp, health
+    max_hp = min(150.0, max_hp + 25.0)
+    health = min(max_hp, health + 25.0)
+
+def _upg_explorer():
+    global chest_mult
+    chest_mult *= 2.0
+
+def _upg_rapid():
+    global rapid_fire_active
+    rapid_fire_active = True
+
+def _upg_combo():
+    global combo_ext
+    combo_ext += 1.0
+
+def _upg_ammo_cache():
+    ammo.update({k: MAX_AMMO[k] for k in ammo})
+
+def _upg_grenade_pack():
+    MAX_AMMO["grenade"] += 3
+    ammo["grenade"] = min(MAX_AMMO["grenade"], ammo["grenade"] + 3)
+
+def _upg_quiver():
+    MAX_AMMO["bow"] += 6
+    ammo["bow"] = min(MAX_AMMO["bow"], ammo["bow"] + 6)
+
+
+_ALL_UPGRADES = [
+    ("SPEED BOOST",   "Move 20% faster",            _upg_speed),
+    ("DAMAGE UP",     "+50% damage per hit (stacks)", _upg_damage),
+    ("STEEL SKIN",    "25% less incoming damage",    _upg_armor),
+    ("MAX HP +25",    "Raise max health (cap 150)",  _upg_maxhp),
+    ("EXPLORER",      "Chests give 2x points",       _upg_explorer),
+    ("RAPID FIRE",    "Gun cooldown -30%",            _upg_rapid),
+    ("COMBO MASTER",  "+1s on combo window",         _upg_combo),
+    ("AMMO CACHE",    "Full ammo refill all weapons", _upg_ammo_cache),
+    ("GRENADE PACK",  "+3 grenades, higher cap",     _upg_grenade_pack),
+    ("QUIVER",        "+6 arrows, higher cap",       _upg_quiver),
+]
+
+
+def _apply_upgrade(idx):
+    global upgrade_pending
+    label, desc, fn = _upgrade_choices[idx]
+    fn()
+    popup(f"Upgrade: {label}!", color.cyan)
+    for card in upgrade_cards:
+        destroy(card)
+    upgrade_cards.clear()
+    upgrade_pending = False
+    refresh_hud()
+
+
+def show_upgrades():
+    global upgrade_pending, _upgrade_choices
+    upgrade_pending = True
+    pool = list(_ALL_UPGRADES)
+    random.shuffle(pool)
+    _upgrade_choices = pool[:3]
+    upgrade_cards.clear()
+    for i, (label, desc, _) in enumerate(_upgrade_choices):
+        x = -0.38 + i * 0.38
+        card_bg = Entity(parent=camera.ui, model="quad",
+                         color=color.hsv(220, 0.6, 0.25), scale=(0.34, 0.22), z=0.5,
+                         position=(x, -0.05))
+        num = Text(text=f"[{i+1}]", parent=camera.ui, scale=1.4,
+                   color=color.yellow, position=Vec2(x - 0.11, 0.03))
+        lbl = Text(text=label, parent=camera.ui, scale=1.0,
+                   color=color.white, position=Vec2(x - 0.15, -0.02))
+        dsc = Text(text=desc, parent=camera.ui, scale=0.75,
+                   color=color.hsv(0, 0, 0.75), position=Vec2(x - 0.15, -0.07))
+        upgrade_cards.extend([card_bg, num, lbl, dsc])
+    header = Text(text="CHOOSE AN UPGRADE  (press 1 / 2 / 3)",
+                  parent=camera.ui, origin=(0, 0), scale=1.3,
+                  color=color.cyan, position=Vec2(0, 0.12))
+    upgrade_cards.append(header)
+
+
+# ---------------------------------------------------------------------------
 # Ursina hooks
 # ---------------------------------------------------------------------------
 def input(key):
+    global reloading, reload_timer
+
+    # --- upgrade selection intercepts number keys ---
+    if upgrade_pending:
+        if key == "1":
+            _apply_upgrade(0)
+        elif key == "2":
+            _apply_upgrade(1)
+        elif key == "3":
+            _apply_upgrade(2)
+        return   # eat all input during upgrade screen
+
     if key == "left mouse down":
         attack()
     elif key == "right mouse down":
@@ -1201,7 +1595,11 @@ def input(key):
     elif key == "q":
         set_weapon(WEAPONS[(WEAPONS.index(current_weapon) + 1) % len(WEAPONS)])
     elif key == "r":
-        locate_target()
+        # R = reload if weapon has ammo system, else locate nearest target
+        if current_weapon in ammo and ammo[current_weapon] < MAX_AMMO[current_weapon]:
+            _start_reload()
+        else:
+            locate_target()
     elif key == "escape":
         application.quit()
 
@@ -1216,7 +1614,8 @@ def end_level(reason):
     status_text.color = color.lime
     line = f"{reason}\nLevel score: {points}    Total: {total_points}"
     if level_index < len(LEVELS) - 1:
-        status_text.text = line + "\nNext level..."
+        status_text.text = line + "\nChoose your upgrade..."
+        invoke(show_upgrades, delay=1.2)
     else:
         won = True
         status_text.text = f"VICTORY!  All levels complete\nFinal score: {total_points}"
@@ -1225,10 +1624,52 @@ def end_level(reason):
 def update():
     global attack_cd, fx_t, respawn_timer, health, intro_timer, level_timer
     global transitioning, transition_timer, level_index, won
-    global cam_shake, bob_t
+    global cam_shake, bob_t, _last_timer_sec
+    global combo, combo_timer, stamina, stamina_exhausted, stamina_regen_lock
+    global reloading, reload_timer, reload_weapon, boss_spawned
 
     attack_cd = max(0.0, attack_cd - time.dt)
     fx_t += time.dt
+
+    # --- combo decay ---
+    if combo > 0:
+        combo_timer -= time.dt
+        if combo_timer <= 0:
+            combo = 0
+            combo_text.text = ""
+
+    # --- reload timer ---
+    if reloading:
+        reload_timer -= time.dt
+        if reload_timer <= 0:
+            ammo[reload_weapon] = MAX_AMMO[reload_weapon]
+            reloading = False
+            reload_weapon = None
+            popup("Reloaded!", color.cyan)
+            refresh_hud()
+
+    # --- stamina ---
+    sprinting = (held_keys.get("shift", False) and
+                 (held_keys['w'] or held_keys['s'] or held_keys['a'] or held_keys['d'])
+                 and not player_dead and not stamina_exhausted)
+    if sprinting:
+        stamina = max(0.0, stamina - time.dt * 25.0)
+        player.speed = 10.5 + speed_bonus
+        if stamina == 0.0:
+            stamina_exhausted = True
+            stamina_regen_lock = 1.5
+            player.speed = 7.0 + speed_bonus
+    else:
+        if stamina_exhausted:
+            stamina_regen_lock = max(0.0, stamina_regen_lock - time.dt)
+            if stamina > 20.0:
+                stamina_exhausted = False
+        stamina = min(STAMINA_MAX, stamina + time.dt * 12.0)
+        if not sprinting:
+            player.speed = 7.0 + speed_bonus
+    stamina_fg.scale_x = 0.32 * (stamina / STAMINA_MAX)
+    stamina_fg.color = (color.hsv(210, 0.8, 0.9) if not stamina_exhausted
+                        else color.hsv(0, 0, 0.45))
 
     # --- camera shake: decay roll each frame; FPC doesn't touch rotation_z ---
     camera.rotation_z = camera.rotation_z * max(0.0, 1.0 - time.dt * 16)
@@ -1257,7 +1698,7 @@ def update():
 
     if transitioning:
         transition_timer -= time.dt
-        if transition_timer <= 0 and not won:
+        if transition_timer <= 0 and not won and not upgrade_pending:
             if level_index < len(LEVELS) - 1:
                 level_index += 1
                 build_level(level_index)
@@ -1276,8 +1717,17 @@ def update():
             status_text.text = ""
 
     # countdown to the 2-minute auto-advance
-    level_timer -= time.dt
-    refresh_hud()
+    level_timer = max(0.0, level_timer - time.dt)   # Bug 6: never go negative
+
+    # Bug 1: rebuild text only when the displayed second changes; update HP bar every frame
+    global _last_timer_sec
+    _sec = int(level_timer)
+    if _sec != _last_timer_sec:
+        _last_timer_sec = _sec
+        refresh_hud()
+    frac = max(0.0, health) / 100.0
+    hp_fg.scale_x = 0.32 * frac
+    hp_fg.color = color.lime if frac > 0.5 else (color.orange if frac > 0.25 else color.red)
 
     if player.y < -8:
         respawn(); return
@@ -1286,8 +1736,30 @@ def update():
     if cell in lava_cells and abs(player.y - lava_height.get(cell, 0)) < 1.6:
         damage_player(35 * time.dt)
 
-    if health < 100:
-        health = min(100.0, health + time.dt * 2.0)
+    if health < max_hp:
+        health = min(max_hp, health + time.dt * 2.0)
+
+    # Boss spawn: when all sheep and all-but-last hunter are dead
+    if (not boss_spawned and sheep_left() == 0 and
+            hunters_left() == 1 and total_hunters >= 3):
+        boss_spawned = True
+        x, z = random_open()
+        bh = BossHunter(position=(x, 0, z))
+        hunter_list.append(bh)
+
+    # --- shrinking zone (last 20 seconds) ---
+    if level_timer <= 20 and level_timer > 0:
+        zone_frac = level_timer / 20.0          # 1.0 → 0.0 as time runs out
+        safe_r = max(4.0, min(WIDTH, HEIGHT) * 0.4 * zone_frac)
+        cx, cz = WIDTH / 2, HEIGHT / 2
+        dx, dz = player.x - cx, player.z - cz
+        dist_from_center = math.sqrt(dx * dx + dz * dz)
+        if dist_from_center > safe_r:
+            overshoot = dist_from_center - safe_r
+            damage_player(overshoot * 5 * time.dt)
+        # pulse the vignette red
+        zone_alpha = 0.18 * (1.0 - zone_frac) * (0.6 + 0.4 * math.sin(fx_t * 6))
+        damage_overlay.alpha = max(damage_overlay.alpha, zone_alpha)
 
     # advance when everything is dead, or when the 2-minute timer runs out
     if sheep_left() == 0 and hunters_left() == 0:
